@@ -48,6 +48,8 @@ uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
 | GET | `/api/v1/plans/{plan_id}` | 获取完整计划、节点状态、分片池和资源账本 |
 | POST | `/api/v1/plans/{plan_id}/batches/{batch_id}/report` | 回报批次成功/失败 |
 | POST | `/api/v1/plans/{plan_id}/batches/{batch_id}/retry` | 重试失败批次或获取当前运行租约 |
+| POST/GET | `/api/v1/plans/{plan_id}/failure-impact` | 两座机架同时断电的条带读能力影响查询 |
+| GET | `/api/v1/plans/{plan_id}/racks` | 查看节点-机架对应表 |
 | POST | `/api/reports` | 在 body 中传 `plan_id`、`batch_id` 的扁平回报接口 |
 | POST | `/api/retry` | 在 body 中传 `plan_id`、`batch_id` 的扁平重试接口 |
 
@@ -127,6 +129,50 @@ curl -sS -X POST \
   -H 'Content-Type: application/json' \
   -d '{"status":"success"}'
 ```
+
+## 机架断电影响查询（两座机架同时断电演练）
+
+创建计划时可通过 `node_racks`（也兼容 `rack_mapping`、`node_to_rack`、反向的 `racks: {机架: [节点...]}`、节点对象上的 `rack_id`/`rack`/`failure_domain` 等形式）提交节点与机架的对应表：
+
+```json
+{
+  "plan_id": "rack-drill",
+  "node_racks": {"n1": "r1", "n2": "r1", "n3": "r2", "n4": "r3"},
+  "stripes": [
+    {"stripe_id": "stripe-a", "k": 2, "existing_shards": [
+      {"shard_id": "a0", "node_id": "n1"},
+      {"shard_id": "a1", "node_id": "n3"},
+      {"shard_id": "a2", "node_id": "n4"}
+    ]}
+  ]
+}
+```
+
+指定**两个不同机架**进行查询：
+
+```bash
+curl -sS -X POST \
+  http://localhost:8000/api/v1/plans/rack-drill/failure-impact \
+  -H 'Content-Type: application/json' \
+  -d '{"racks": ["r1", "r2"]}'
+```
+
+也支持 `GET /api/v1/plans/{plan_id}/impact?rack_a=r1&rack_b=r2`、`?racks=r1&racks=r2`、逗号形式 `?racks=r1,r2`，以及 `/rack-impact`、`/rack-outage-impact`、`/drill` 等路径别名和 `POST /api/failure-impact`（body 中带 `plan_id`）。
+
+返回中 `impacted_stripes`（同时以 `unreadable_stripes`、`at_risk_stripes`、`stripes`、`items` 等键给出同一名单）列出“平时可用片数已达到 `k`、断电后不足 `k`”的条带，每条给出：
+
+- `remaining_shards`：断电后剩余的可读**不同分片数**（同时以 `remaining_count`、`surviving_shards` 等键给出）；
+- `available_shards` / `current_shards`：平时按已知机架统计的可用片数；
+- `distinct_shards`：按 `shard_id` 去重后的确认分片数；
+- `remaining_shard_ids`、`lost_shard_ids`、`racks_with_replicas` 等辅助字段。
+
+统计规则：
+
+- 同一 `shard_id` 在多个节点/多处副本只计一片；只要还有一副本位于两座被查机架之外的**已知机架**，该片断电后仍可用。
+- 节点未在机架表中声明、机架为 `null`/空/`unknown` 等，均视为“机架不明副本”，**始终按不可用计**：它不能作为断电后的存活副本，也不计入平时的可用片数。
+- 常规查询只检查在被查机架上确有副本的条带。
+- 查询只按当前**已确认**分片（创建时的现有分片、成功的 `completed_batches`，以及后续整批 `success` 回报提交的分片）计算；未回报成功的计划写入不参与。批次结算与查询通过同一把异步锁互不破坏，整批成功后新分片才进入后续查询。
+- 同 `plan_id` 重新创建会用新计划的分片与机架表整体替换旧状态，后续查询不再读取旧表。
 
 ## 响应中的关键字段
 

@@ -28,6 +28,18 @@ class PlanService:
             for batch in plan.get("batches", []):
                 batch["id"] = batch["batch_id"]
 
+            # Rack/failure-domain correspondence and stripe k table are kept
+            # on the plan document itself so same-id recreation fully replaces
+            # them and impact queries never read stale topology.
+            plan["node_racks"] = copy.deepcopy(request.node_racks)
+            plan["rack_mapping"] = copy.deepcopy(request.node_racks)
+            plan["node_rack_ids"] = dict(request.node_rack_ids)
+            plan["rack_ids"] = sorted(
+                {rack for rack in request.node_rack_ids.values() if rack is not None}
+            )
+            plan["stripe_k"] = {stripe.stripe_id: stripe.k for stripe in request.stripes}
+            plan["stripe_order"] = [stripe.stripe_id for stripe in request.stripes]
+
             if plan["feasible"]:
                 self._initialize_runtime(plan, request)
 
@@ -109,6 +121,109 @@ class PlanService:
                 }
                 for plan in self._plans.values()
             ]
+
+    async def query_failure_impact(
+        self, plan_id: str, racks: tuple[str, str] | list[str]
+    ) -> dict[str, Any]:
+        """Rack-outage impact using only currently confirmed/committed shards.
+
+        The service lock serializes the short read against batch settlement,
+        so reports arriving concurrently can never corrupt the calculation;
+        a successfully reported whole batch simply becomes visible to later
+        queries through ``plan['shard_pool']``.
+        """
+
+        async with self._lock:
+            if plan_id not in self._plans:
+                raise PlanNotFoundError(plan_id)
+            return self._build_failure_impact(plan_id, racks)
+
+    def _build_failure_impact(
+        self, plan_id: str, racks: tuple[str, str] | list[str]
+    ) -> dict[str, Any]:
+        from .rack_impact import evaluate_rack_impact
+
+        plan = self._plans[plan_id]
+        request = self._requests.get(plan_id)
+
+        node_rack_ids = dict(plan.get("node_rack_ids") or {})
+        if not node_rack_ids and request is not None:
+            node_rack_ids = dict(request.node_rack_ids)
+
+        k_by_stripe = dict(plan.get("stripe_k") or {})
+        stripe_order = list(plan.get("stripe_order") or [])
+        if request is not None:
+            for stripe in request.stripes:
+                k_by_stripe.setdefault(stripe.stripe_id, stripe.k)
+                if stripe.stripe_id not in stripe_order:
+                    stripe_order.append(stripe.stripe_id)
+
+        shard_pool = plan.get("shard_pool")
+        if shard_pool is None:
+            # Infeasible plans have no runtime pool yet; derive the confirmed
+            # view (existing shards + successful completed batches) directly.
+            from .scheduler import initialize_state
+
+            if request is None:
+                shard_pool = {}
+            else:
+                pool, _capacity, _seq, _warnings = initialize_state(request)
+                shard_pool = {
+                    stripe_id: [ref.to_dict() for ref in refs]
+                    for stripe_id, refs in pool.items()
+                }
+
+        result = evaluate_rack_impact(
+            shard_pool=shard_pool,
+            k_by_stripe=k_by_stripe,
+            node_racks=node_rack_ids,
+            racks=racks,
+            stripe_order=stripe_order,
+        )
+        result["plan_id"] = plan_id
+        result["id"] = plan_id
+        result["plan_status"] = plan.get("status")
+        result["feasible"] = plan.get("feasible")
+        return result
+
+    def evaluate_inline_impact(
+        self, payload: dict[str, Any], racks: tuple[str, str] | list[str]
+    ) -> dict[str, Any]:
+        """Stateless impact calculation for a full schedule-like payload."""
+
+        from .rack_impact import evaluate_rack_impact
+        from .scheduler import initialize_state
+
+        request = normalize_schedule_request(payload)
+        pool, _capacity, _seq, _warnings = initialize_state(request)
+        shard_pool = {
+            stripe_id: [ref.to_dict() for ref in refs]
+            for stripe_id, refs in pool.items()
+        }
+        result = evaluate_rack_impact(
+            shard_pool=shard_pool,
+            k_by_stripe={s.stripe_id: s.k for s in request.stripes},
+            node_racks=request.node_rack_ids,
+            racks=racks,
+            stripe_order=[s.stripe_id for s in request.stripes],
+        )
+        maybe_id = payload.get("plan_id") or payload.get("request_id") or payload.get("id")
+        result["plan_id"] = str(maybe_id) if maybe_id is not None else None
+        return result
+
+    async def get_rack_topology(self, plan_id: str) -> dict[str, Any]:
+        async with self._lock:
+            if plan_id not in self._plans:
+                raise PlanNotFoundError(plan_id)
+            plan = self._plans[plan_id]
+            raw = plan.get("node_racks") or {}
+            return {
+                "plan_id": plan_id,
+                "node_racks": copy.deepcopy(raw),
+                "rack_mapping": copy.deepcopy(raw),
+                "racks": list(plan.get("rack_ids") or []),
+                "rack_ids": list(plan.get("rack_ids") or []),
+            }
 
     async def report_batch(
         self,

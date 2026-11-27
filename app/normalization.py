@@ -14,6 +14,11 @@ from .models import (
     ShardRef,
     Stripe,
 )
+from .rack_impact import (
+    canonicalize_node_racks,
+    extract_node_rack_values,
+    rack_map_from_nodes,
+)
 
 
 _MISSING = object()
@@ -117,6 +122,12 @@ def normalize_schedule_request(payload: Any) -> ScheduleRequest:
 
     completed = _normalize_completed_batches(payload)
 
+    # Node -> rack correspondence: per-node rack fields plus any explicit
+    # mapping document (node_racks / rack_mapping / inverse rack lists / ...).
+    node_racks = rack_map_from_nodes(nodes)
+    node_racks.update(extract_node_rack_values(payload))
+    node_rack_ids = canonicalize_node_racks(node_racks)
+
     request_id = pick(payload, "request_id", "id", "plan_id", default=None)
     return ScheduleRequest(
         stripes=stripes,
@@ -126,6 +137,8 @@ def normalize_schedule_request(payload: Any) -> ScheduleRequest:
         config=config,
         warnings=warnings,
         request_id=str(request_id) if request_id is not None else None,
+        node_racks=node_racks,
+        node_rack_ids=node_rack_ids,
     )
 
 
@@ -314,11 +327,32 @@ def _normalize_nodes(docs: dict[str, dict[str, Any]]) -> dict[str, NodeResources
         if outbound is None:
             outbound = shared_bw
 
+        rack_value = pick(
+            doc,
+            "rack_id",
+            "rackid",
+            "rack",
+            "racks",
+            "rack_name",
+            "rackname",
+            "rack_ref",
+            "failure_domain",
+            "failure_domain_id",
+            "fault_domain",
+            "domain",
+            "domain_id",
+            "availability_zone",
+            "az",
+            "zone",
+            default=None,
+        )
+
         nodes[node_id] = NodeResources(
             node_id=node_id,
             available_capacity=capacity,
             inbound_bandwidth=inbound,
             outbound_bandwidth=outbound,
+            rack_id=rack_value,
         )
     return nodes
 
@@ -536,9 +570,43 @@ def _normalize_existing_shards(stripe_id: str, raw: Any) -> list[ShardRef]:
         elif isinstance(item, int):
             result.append(ShardRef(shard_id=f"{stripe_id}-{item}", node_id=str(item)))
         elif isinstance(item, dict):
-            node_id = str(pick(item, "node_id", "node", "target_node", "host", "id"))
             shard_id = pick(item, "shard_id", "id", "index", "shard", default=f"{stripe_id}-existing-{pos}")
-            result.append(ShardRef(shard_id=str(shard_id), node_id=node_id))
+            # A shard document may enumerate several replica locations, e.g.
+            # {"shard_id": "x", "nodes": ["n1", "n4"]}; expand to one ref per
+            # location while preserving the shared shard identity.
+            replica_nodes = None
+            for replica_key in (
+                "nodes",
+                "node_ids",
+                "replica_nodes",
+                "replicas",
+                "locations",
+                "hosts",
+                "targets",
+            ):
+                value = item.get(replica_key)
+                if isinstance(value, (list, tuple)) and value:
+                    replica_nodes = list(value)
+                    break
+            if replica_nodes is not None:
+                for replica in replica_nodes:
+                    if isinstance(replica, str):
+                        if "@" in replica:
+                            replica_shard, node_id = replica.split("@", 1)
+                            ref_shard = replica_shard or str(shard_id)
+                        else:
+                            node_id = replica
+                            ref_shard = str(shard_id)
+                        result.append(ShardRef(shard_id=ref_shard, node_id=str(node_id)))
+                    elif isinstance(replica, dict):
+                        node_id = str(pick(replica, "node_id", "node", "target_node", "host", "id"))
+                        ref_shard = pick(
+                            replica, "shard_id", "id", default=str(shard_id)
+                        )
+                        result.append(ShardRef(shard_id=str(ref_shard), node_id=node_id))
+            else:
+                node_id = str(pick(item, "node_id", "node", "target_node", "host", "id"))
+                result.append(ShardRef(shard_id=str(shard_id), node_id=node_id))
         else:
             raise ScheduleValidationError(f"invalid existing shard in stripe {stripe_id}: {item!r}")
     return result

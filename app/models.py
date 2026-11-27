@@ -42,6 +42,7 @@ class NodeResources:
     inbound_bandwidth: float | None = None
     outbound_bandwidth: float | None = None
     known: bool = True
+    rack_id: Any = None
 
 
 @dataclass(frozen=True)
@@ -80,3 +81,7 @@ class ScheduleRequest:
     config: ScheduleConfig
     warnings: list[str] = field(default_factory=list)
     request_id: str | None = None
+    # Raw node id -> rack id correspondence submitted with the plan.
+    node_racks: dict[str, Any] = field(default_factory=dict)
+    # Canonicalized node id -> rack token (None means rack unknown).
+    node_rack_ids: dict[str, str | None] = field(default_factory=dict)
